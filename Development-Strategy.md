@@ -4,13 +4,15 @@
 
 **The decision behind this page** (the platform owner, 17 September 2026): *the Go layer built on go-platform is the main thread of further development of every application in the Apostol ecosystem; business logic may and must be implemented in the Go layer.* It extends the earlier decision of the Graftio track, where Go was allowed to be a transport over `api.*` only. It does not replace Platform 2.0 (the clean-slate line): it is the road from the applications that exist to it.
 
+**Revision of 26 September 2026 (the platform owner):** the Go process connects to PostgreSQL as **`daemon`**, not `apibot`, and reaches `api.*` only through helpers in schema `daemon` (see § 2 and [[API-v1-to-v2-Migration]] § 0). The helper set is being added to db-platform; until a deployment runs a db-platform version that carries it, the Go process stays on the **transitional** `apibot` path described in the previous revision. New work targets the `daemon` path.
+
 ---
 
 ## 1. What changed and why it matters
 
 Apostol CRM of the first generation had exactly two places for logic: C++ (libapostol, in-process modules) or PL/pgSQL (db-platform). C++ was chosen to be a thin transport, so the whole application — data model, workflow, access, and also HTTP routing, field checks and JSON envelopes — lived in PostgreSQL. One HTTP request was one `api.run`; composing several operations meant writing another PL/pgSQL function. The REST layer alone (`rest.*`) grew to ~27 000 lines of SQL.
 
-go-platform adds a third place. A Go process behind Gateway API opens one transaction per request, establishes the session with `api.authorize_local`, and can then call **any number of `api.*` functions in sequence, branch on their results, and commit or roll back as one action** — something no v1 request could do. Around that transaction the process has everything a real application layer has: types, tests, generators, HTTP clients, concurrency, N instances. PL/pgSQL keeps what it is good at: the model, constraints, the workflow catalogue, the access rules and the atomic primitives. C++ keeps what it is good at: the gateway, OAuth2, WebSocket events, OCPP and file transfer.
+go-platform adds a third place. A Go process behind Gateway API opens one transaction per request, has the database validate the token and establish the session through a `daemon.*` helper, and can then call **any number of `api.*` functions — through that helper — in sequence, branch on their results, and commit or roll back as one action** — something no v1 request could do. Around that transaction the process has everything a real application layer has: types, tests, generators, HTTP clients, concurrency, N instances. PL/pgSQL keeps what it is good at: the model, constraints, the workflow catalogue, the access rules and the atomic primitives. C++ keeps what it is good at: the gateway, OAuth2, WebSocket events, OCPP and file transfer.
 
 That is the whole strategy in one sentence: **primitives and rules in PostgreSQL, composition and integration in Go, transport in C++ until Platform 2.0 removes the need for it.**
 
@@ -22,18 +24,18 @@ That is the whole strategy in one sentence: **primitives and rules in PostgreSQL
 clients ──► C++ worker (libapostol)                       ──► Go process (go-platform + project packages) ──► PostgreSQL (db-platform + project configuration)
             AuthServer  /oauth2/*        JWT out                 one request = one transaction                     kernel.*  data, catalogue, workflow, access
             GatewayAPI  /api/v2/* ─ HTTP ─────────────────────► platform-service: api.* composition,               api.*     SECURITY DEFINER primitives, views
-                        /gateway/* ◄─ WebSocket ── control ───  integrations, adapters, jobs                        daemon.*  what C++ needs (fetch, login, observer)
-            AppServer   /api/v1/*  (until migrated)             role apibot                                          gateway.* routing mirror
+                        /gateway/* ◄─ WebSocket ── control ───  integrations, adapters, jobs                        daemon.*  what C++ and Go need (fetch, login, observer; the gateway helpers)
+            AppServer   /api/v1/*  (until migrated)             role daemon (transitional: apibot)                   gateway.* routing mirror
             WebSocketAPI events, FileServer, PGHTTP, OCPP CS    role daemon
 ```
 
 | Layer | Owns | Must not |
 |---|---|---|
 | **PostgreSQL** — db-platform + `configuration/<project>` | the data model (`db.*`, one table per class), the workflow catalogue (entities, classes, states, the closed list of actions, methods, transitions), access decisions (`current_userid()`, `Access*` views, three dimensions of access), integrity (`CHECK`, `UNIQUE`, `FK`, guards in triggers), the `api.*` primitives (`get/list/count/set/delete/<action>` per entity, `authorize`, `parse_message`), the event log, the API log, the outbox tables when a project has them | parse HTTP, format envelopes, call external services synchronously, hold orchestration that spans several primitives when that orchestration is new — that is § 3 |
-| **Go** — go-platform + `configuration/<project>` packages | the request path (`lib/pgtx`), `/api/v2` resources (`lib/rest`, `lib/query`), **business logic that composes primitives**, integrations with external systems (payment providers, roaming hubs, LLM providers, maps, SMS), adapters behind one interface, background work (jobs, timers, outbox dispatch), computations that are awkward in SQL, typed OpenAPI, the parity and integration tests | authenticate (AuthServer issues tokens; Go verifies them), bypass `api.authorize` or `Access*` views, touch `kernel`/`db` tables directly (the role cannot), open a second transaction for one request, keep state between requests (sessions live in `db.session`), serve `/api/v2` over WebSocket |
+| **Go** — go-platform + `configuration/<project>` packages | the request path (`lib/pgtx`), `/api/v2` resources (`lib/rest`, `lib/query`), **business logic that composes primitives**, integrations with external systems (payment providers, roaming hubs, LLM providers, maps, SMS), adapters behind one interface, background work (jobs, timers, outbox dispatch), computations that are awkward in SQL, typed OpenAPI, the parity and integration tests | authenticate (AuthServer issues tokens; Go verifies them), bypass the session the database establishes or the `Access*` views, call `api.*` other than through the `daemon.*` helpers, touch `kernel`/`db` tables directly (the role cannot), open a second transaction for one request, keep state between requests (sessions live in `db.session`), serve `/api/v2` over WebSocket |
 | **C++** — libapostol worker | OAuth2 (`AuthServer`), the gateway (`GatewayAPI`), events over WebSocket (`WebSocketAPI`), files (`FileServer`), outgoing HTTP continuations (`PGHTTP`/`http.*`), OCPP Central System, `AppServer` for `/api/v1` while consumers remain | grow new business logic; every new capability that is not transport goes to Go |
 
-**The database trusts the session code and nothing else.** The signature of a JWT is verified in Go (and again in the gateway); the database receives `sub` and decides who the user is and what they may see. Go never carries an identity the database did not establish inside the current transaction.
+**The database trusts the session code and nothing else.** The signature of a JWT is verified in Go (and again in the gateway); the database validates the token itself in the `daemon.*` helper, takes `sub` and decides who the user is and what they may see. The `daemon.*` functions are `SECURITY DEFINER` (owner `kernel`) — that is how `daemon` reaches `api.*` without any grant on schema `api`, exactly as `AppServer` does through `daemon.fetch`. Go never carries an identity the database did not establish inside the current transaction.
 
 ---
 
@@ -114,7 +116,7 @@ The team is split by language and by repository; each agent owns one layer and a
 
 | Agent | Owns | Asks |
 |---|---|---|
-| database (`*-db`) | all SQL: db-platform and the project configuration; every `api.*` signature; grants to `apibot`; patches | nothing before changing a signature Go calls — the Go agent is told first |
+| database (`*-db`) | all SQL: db-platform and the project configuration; every `api.*` signature; the `daemon.*` helpers Go calls (transitional: grants to `apibot`); patches | nothing before changing a signature Go calls — the Go agent is told first |
 | Go (`*-go`) | `go/`: platform submodule and project packages, their tests, the wiki section on Go | the database agent for signatures (`grep` in `api.sql` **before** calling; invent nothing); the C++ agent for the gateway seam; devops for how the binary reaches a deployment |
 | C++ (`*-backend`, `*-apostol`) | the worker and libapostol: gateway, auth, WS, OCPP, file server | — |
 | QA (`*-qa`) | the cross-layer harness; tests every layer, fixes none — a red test is a card to the layer | — |
@@ -128,7 +130,7 @@ Non-negotiable practices:
 - **Review before commit, started by the author** (a code-review subagent with an entry point). The review reads code; a doubt about the premise under the code goes to the neighbouring agent.
 - **Commit by path, never `git add -A`; push, tag and release only on the owner's word**, recorded and handed with the line of the record. The platform submodule is committed first, so the pin the project commits exists.
 - **Framework changes are made inside the project's submodule, tested with the project's modules, then pushed upstream** — mirrors are `git pull` only.
-- **"It works" is accepted only with the command and its output**: `go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 -race` in both modules; the integration run as `apibot` naming the db-platform version; the parity tool for a migrated resource.
+- **"It works" is accepted only with the command and its output**: `go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 -race` in both modules; the integration run under the role the process uses in the deployment (`daemon`; `apibot` on the transitional path) naming the db-platform version; the parity tool for a migrated resource.
 - **Production databases are never rebuilt.** Every schema change is a patch; the Go layer follows the database, never the reverse.
 - **Public repositories are documentation-complete in themselves:** a reader with only the repository must understand it; contract numbers, card ids and internal wiki paths do not appear there.
 
@@ -141,7 +143,7 @@ Non-negotiable practices:
 | A new PL/pgSQL function that only calls three `api.*` functions in a row | a Go handler with one `Runner.Do` |
 | A Go handler that writes `db.*` through a view or a `kernel` function | `api.set_<x>` / the action; if no primitive exists, a card to the database agent |
 | Re-checking access in Go ("if the user is an operator then…") | the `Access*` view decides; Go handles the `401`/`403` the database returns |
-| A second transaction in one request "to log the error" | `ROLLBACK`, then `api.parse_message` on a separate connection — the library does this |
+| A second transaction in one request "to log the error" | `daemon` path: the helper that closes the request records the outcome inside the same transaction; transitional `apibot` path: `ROLLBACK`, then `api.parse_message` on a separate connection — the library does this |
 | A `/api/v2` route that returns `200` with an error inside | HTTP status + `problem+json` |
 | Ignoring the part of a query string the handler did not understand | `400`; the missing filter that returned "everything" deleted 96 users once |
 | A background job that keeps state in the process | state in the database, lease with `SKIP LOCKED`, idempotent by key; the process is disposable |

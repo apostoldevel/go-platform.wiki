@@ -10,20 +10,20 @@
 
 ```
 v1   client ── POST /api/v1/<path> ──► AppServer (C++) ──► daemon.fetch ──► api.run ──► rest.<route>() ──► api.* ──► JSON envelope, 200 always
-v2   client ── GET|POST|PATCH|DELETE /api/v2/<resource> ──► GatewayAPI (C++) ── HTTP ──► Go process (go-platform host) ──► api.* ──► HTTP status, problem+json on error
+v2   client ── GET|POST|PATCH|DELETE /api/v2/<resource> ──► GatewayAPI (C++) ── HTTP ──► Go process (go-platform host) ──► daemon.* helper ──► api.* ──► HTTP status, problem+json on error
 ```
 
 | | v1 | v2 |
 |---|---|---|
 | Who parses the HTTP request | PostgreSQL (`rest.*`: ~27 k lines of PL/pgSQL for routing, field checks, envelopes) | Go (typed handlers, `lib/rest`, `lib/query`) |
-| Who authenticates | AppServer validates the token, `daemon.fetch` sets the session | GatewayAPI verifies the JWT, forwards `Authorization: Bearer`; the Go host verifies the signature **again** before any route; `api.authorize[_local]` establishes the session inside the transaction |
-| Database role | `daemon` (sees schema `daemon` only) | `apibot` (sees schema `api` only: EXECUTE on `api.*`, SELECT on `api.*` views, schema `gateway`) |
-| Business logic | `api.*` → `kernel` (PL/pgSQL) | **unchanged**: the same `api.*` functions, called directly |
+| Who authenticates | AppServer validates the token, `daemon.fetch` sets the session | GatewayAPI verifies the JWT, forwards `Authorization: Bearer`; the Go host verifies the signature **again** before any route; the `daemon.*` helper validates the token and establishes the session inside the transaction (transitional: `api.authorize[_local]` under `apibot`) |
+| Database role | `daemon` (sees schema `daemon` only) | `daemon` (sees schema `daemon` only; the `daemon.*` functions are `SECURITY DEFINER` and call `api.*`). Transitional: `apibot` (sees schema `api` only: EXECUTE on `api.*`, SELECT on `api.*` views, schema `gateway`) |
+| Business logic | `api.*` → `kernel` (PL/pgSQL) | **unchanged**: the same `api.*` functions, called through the `daemon.*` helper (transitional: directly) |
 | Transaction | one `api.run` = one transaction | one HTTP request = one transaction (`lib/pgtx`) |
 | Errors | `{error: {code, message}}` inside a `200` | `application/problem+json`, HTTP status from the error catalogue |
 | Events / subscriptions | `WebSocketAPI` | **unchanged**: `WebSocketAPI`; `/api/v2/*` over WebSocket is refused by design |
 
-**Invariant of the whole migration:** the database's business logic, data model, access rules, workflow, OCPP/OCPI and payment subsystems **do not change**. The database patch for v2 is one module (`gateway`: `api.authorize_local`, `api.log_request`, `gateway.node`, grants to `apibot`) and nothing else. If a step below seems to require a change in `kernel` or in an `api.*` signature, the step is wrong or the `api.*` function has a defect that v1 was hiding — file it against the database layer, do not work around it in Go.
+**Invariant of the whole migration:** the database's business logic, data model, access rules, workflow, OCPP/OCPI and payment subsystems **do not change**. The database patch for v2 is the `gateway` module plus the `daemon.*` helpers the Go process calls (transitional path: `api.authorize_local`, `api.log_request`, `gateway.node`, grants to `apibot`) and nothing else. If a step below seems to require a change in `kernel` or in an `api.*` signature, the step is wrong or the `api.*` function has a defect that v1 was hiding — file it against the database layer, do not work around it in Go.
 
 ---
 
@@ -32,7 +32,7 @@ v2   client ── GET|POST|PATCH|DELETE /api/v2/<resource> ──► GatewayAPI
 | # | Prerequisite | How to verify |
 |---|---|---|
 | 1 | db-platform version with the `gateway` module; `platform.DBPlatform` in go-platform names the version the integration tests last ran against | `cat db/sql/platform/VERSION` equals `platform.DBPlatform`; a mismatch is a red integration test, not a warning |
-| 2 | `apibot` can call `api.*` and read `api.*` views | `SELECT has_function_privilege('apibot','api.authorize_local(varchar,text,inet)','EXECUTE')`; `has_table_privilege('apibot','api.<view>','SELECT')` for every view a package reads. **A call that works as superuser and fails as `apibot` is a missing grant, not a Go defect** |
+| 2 | The process's role reaches `api.*`: under `daemon` — the db-platform version carries the `daemon.*` gateway helpers and `daemon` may execute them; transitional `apibot` — it can call `api.*` and read `api.*` views | `SELECT has_function_privilege('apibot','api.authorize_local(varchar,text,inet)','EXECUTE')`; `has_table_privilege('apibot','api.<view>','SELECT')` for every view a package reads. **A call that works as superuser and fails as `apibot` is a missing grant, not a Go defect** |
 | 3 | GatewayAPI module in the Apostol worker, `module.GatewayAPI.enable = true`, the module's network in `allowed_cidr`, audience `service` for the control plane | `GET /gateway/…` upgrades with a `client_credentials` token of `service-<domain>` |
 | 4 | The JWT algorithm and secret per audience **as AuthServer signs them** (`conf/oauth2/*.json`), not as `db.audience` stores them | a wrong algorithm is `401 jwt: bad signature` on every request |
 | 5 | The go-platform submodule is pinned and the project module has `replace github.com/apostoldevel/go-platform => ./platform` | `git -C platform status --short` empty; `go build ./...` in both modules |
@@ -82,11 +82,11 @@ Resource names: plural nouns, hyphenated when compound (`event-log`, `state-type
 
 | v1 | Why | Replacement |
 |---|---|---|
-| `/sign/in`, `/sign/out`, `/authenticate`, `/su` | v2 does not authenticate: AuthServer issues the JWT (`/oauth2/token`), Go verifies the signature, the database trusts the session code in `sub`. A second sign-in path is a second door | `/oauth2/token`, `/oauth2/revoke`, `DELETE /api/v2/sessions/{code}` |
+| `/sign/in`, `/sign/out`, `/authenticate`, `/su` | v2 does not authenticate: AuthServer issues the JWT (`/oauth2/token`), Go verifies the signature, the database trusts the session code in `sub`. A second sign-in path is a second door | sign-in: `/oauth2/token`. **Sign-out has no replacement yet:** AuthServer has no `/oauth2/revoke` endpoint (its actions today are `token`, `identifier`, `consent` and the authorization-code flow), and the `__Secure-*` cookies are cleared only by `AppServer` on `/api/v1/sign/out`. Until AuthServer gains a revoke endpoint, `/sign/out` stays on v1 — and `AppServer` cannot be switched off. The platform `sessions` resource is read-only (`GET /api/v2/sessions`) |
 | `/sign/up` | not platform — a configuration function | a project resource under a service token, when the consumer needs it |
 | `/authorize` | the first step of every v2 transaction, not a route | `lib/pgtx` |
 | `/run` | multiplexer of v1 paths | array in `POST` of one resource |
-| `/ping`, `/time` | the gateway's control plane and the `Date` header | — |
+| `/ping`, `/time` | the gateway's control plane and the `Date` header | none as a route. A consumer that needs end-to-end liveness (an offline-capable client polling its server) uses a health resource of the Go process through the gateway — `GET` only, no session, sent **without credentials** (see § 10). The process's own `/healthz` is internal and does not go through the gateway |
 | `/observer/subscribe`, `/unsubscribe`, listener writes | subscriptions live in the WebSocket session; the key is the session code, which never travels in a v2 path or body | `WebSocketAPI`; own subscriptions read-only at `GET /api/v2/observer/listeners` |
 | `/current/session` | the session code is the credential; it is not returned | v2 knows it from `sub` |
 | dead routes (function absent in `pg_proc`) | v1 is not a reference for them | recorded as dead in the registry |
@@ -111,7 +111,7 @@ The Go tree mirrors the SQL tree ([[Development-Strategy]] § Layout):
        })
    ```
 
-   Validate what can be validated **before** the transaction (`rest.IDOf` → `400` without the database); never open a second transaction for one request; never call a `kernel` function without the `api.` prefix — the pool role cannot see it (`api.current_userid()`, not `current_userid()`).
+   Validate what can be validated **before** the transaction (`rest.IDOf` → `400` without the database); never open a second transaction for one request; never call a `kernel` function without the `api.` prefix — the pool role cannot see it (`api.current_userid()`, not `current_userid()`). The sample above is the transitional `apibot` path; on the `daemon` path the same `api.*` call goes through the `daemon.*` helper — the pool role sees schema `daemon` only.
 5. **The manifest is `modules()` in `cmd/<process>/main.go`**, in the order of `\ir` in the matching `create.psql`. What is not imported is not in the binary. The process name at `/register` is the binary's name (`platform-service` is the agreed generic name; CSMS used `csms-api`), not a package name.
 6. **One process, one pool, one gateway socket, one image.** Split by prefix only when load shows it: the same binary with another manifest.
 7. **Prefixes must not overlap across processes** (`409` at `/register`); nested prefixes of the same process are collapsed by `platform.Prefixes` — the gateway routes by longest prefix.
@@ -124,7 +124,7 @@ The Go tree mirrors the SQL tree ([[Development-Strategy]] § Layout):
 |---|---|---|
 | Host | `401` without a database, `404`/`405` + `Allow` as `problem+json`, canonical path, duplicate prefix refused at start | go-platform `module_test.go` — **not duplicated in packages** |
 | Package, unit | manifest builds with `modules(nil, nil)` (constructors touch no database), body validation, query translation | package `_test.go` |
-| Package, integration | every resource against a live db-platform **as `apibot`**, session minted through an administrator login; `GO_TEST_DB_PLATFORM_VERSION` checked | `-tags integration -run Integration` |
+| Package, integration | every resource against a live db-platform **under the deployment's role** (`daemon`; `apibot` on the transitional path), session minted through an administrator login; `GO_TEST_DB_PLATFORM_VERSION` checked | `-tags integration -run Integration` |
 | Parity | for every route of the registry the v2 answer equals the v1 answer on the same data: field set, values, order under a given sort, error codes; **allowed differences are listed in a deviation list approved by the owner**, not discovered at acceptance | the parity tool of the project (CSMS: automated comparison of the old and new implementation, built at stage 2 of the contract) |
 | Cross-layer | the external harness (pytest in CSMS) calls `/api/v2` through the gateway with real tokens; a red test there is a card for the Go layer, never edited by the Go layer | `tests/` of the project |
 | Concurrency | two concurrent requests under different users must not exchange sessions (session context is per transaction; `RESET ALL` on connection return) | package integration test |
@@ -162,7 +162,7 @@ Retiring is per dispatcher, not all at once, and it is the last step, not a mile
 - The registry has every route in exactly one of: migrated (parity green), not migrated (reason), dead.
 - `go test` in both modules green with `-race`; the integration run names the db-platform version it ran against; the cross-layer harness green on `/api/v2` through the gateway.
 - Every consumer in the inventory either moved or has a card naming what holds it.
-- The database patch is exactly the `gateway` module plus grants; `git diff` of `kernel` and of `api.*` signatures is empty.
+- The database patch is exactly the `gateway` module plus the `daemon.*` helpers (transitional: plus grants to `apibot`); `git diff` of `kernel` and of `api.*` signatures is empty.
 - The deviation list is approved and attached to the registry.
 
 ---
@@ -172,7 +172,9 @@ Retiring is per dispatcher, not all at once, and it is the last step, not a mile
 | Trap | Rule |
 |---|---|
 | Session context is **per transaction**, not per connection | `api.authorize[_local]` and every `api.*` call of one request in one transaction; pool `RESET ALL` on release; pgbouncer in **session** mode when the database has no `api.authorize_local` |
-| An aborted transaction cannot explain its own error | `ROLLBACK` first, then `api.parse_message` on a separate connection, then `problem+json` |
+| An aborted transaction cannot explain its own error | `daemon` path: roll back to a savepoint and let the closing helper record the outcome in the same transaction; transitional path: `ROLLBACK` first, then `api.parse_message` on a separate connection, then `problem+json` |
+| The gateway checks the `__Secure-AT` cookie **before** proxying | an expired or malformed cookie is a `401` from the gateway that never reaches the Go process — a liveness probe sent with credentials reports "offline" for a live server; send it without credentials |
+| There is no `/oauth2/revoke` in AuthServer yet | sign-out needs `AppServer` (§ 4); plan the switch-off of `AppServer` after the revoke endpoint exists, not before |
 | `api.*` views are not readable by `apibot` on older db-platform | `GRANT SELECT` is the database's fix (db-platform 1.2.21 grants by default); a `500` on a plain `GET` is a grant defect |
 | Some `api.*` used by v1 are not in the platform (`api.whoami`, `api.signup` are configuration) | a platform package cannot depend on them; the project package can |
 | `rest.<x>` is not module `<x>` | package by the owner of the `api.*` function |
